@@ -1,0 +1,292 @@
+trigger:
+  branches:
+    include:
+    - main
+    - develop
+  paths:
+    exclude:
+    - README.md
+    - docs/*
+
+pr:
+  branches:
+    include:
+    - main
+
+variables:
+  - group: terraform-state
+  - group: azure-credentials
+  - name: dockerRegistryServiceConnection
+    value: 'acr-service-connection'
+  - name: imageRepository
+    value: 'lidl-retail'
+  - name: dockerfilePath.backend
+    value: '$(Build.SourcesDirectory)/apps/backend/Dockerfile'
+  - name: dockerfilePath.frontend
+    value: '$(Build.SourcesDirectory)/apps/frontend/Dockerfile'
+  - name: tag
+    value: '$(Build.BuildId)'
+  - name: vmImageName
+    value: 'ubuntu-latest'
+  - name: terraformVersion
+    value: '1.6.0'
+
+stages:
+- stage: Build
+  displayName: 'Build Docker Images'
+  jobs:
+  - job: BuildBackend
+    displayName: 'Build Backend Image'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+    - task: Docker@2
+      displayName: 'Build Backend Image'
+      inputs:
+        command: build
+        repository: $(imageRepository)-backend
+        dockerfile: $(dockerfilePath.backend)
+        containerRegistry: $(dockerRegistryServiceConnection)
+        tags: |
+          $(tag)
+          latest
+    
+    - task: Docker@2
+      displayName: 'Push Backend Image to ACR'
+      inputs:
+        command: push
+        repository: $(imageRepository)-backend
+        containerRegistry: $(dockerRegistryServiceConnection)
+        tags: |
+          $(tag)
+          latest
+
+  - job: BuildFrontend
+    displayName: 'Build Frontend Image'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+    - task: Docker@2
+      displayName: 'Build Frontend Image'
+      inputs:
+        command: build
+        repository: $(imageRepository)-frontend
+        dockerfile: $(dockerfilePath.frontend)
+        containerRegistry: $(dockerRegistryServiceConnection)
+        tags: |
+          $(tag)
+          latest
+    
+    - task: Docker@2
+      displayName: 'Push Frontend Image to ACR'
+      inputs:
+        command: push
+        repository: $(imageRepository)-frontend
+        containerRegistry: $(dockerRegistryServiceConnection)
+        tags: |
+          $(tag)
+          latest
+
+- stage: TerraformPlanDev
+  displayName: 'Terraform Plan - Dev'
+  dependsOn: Build
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: TerraformPlan
+    displayName: 'Run Terraform Plan'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+    - task: TerraformInstaller@0
+      displayName: 'Install Terraform'
+      inputs:
+        terraformVersion: $(terraformVersion)
+
+    - task: TerraformTaskV4@4
+      displayName: 'Terraform Init'
+      inputs:
+        provider: 'azurerm'
+        command: 'init'
+        workingDirectory: '$(System.DefaultWorkingDirectory)'
+        backendServiceArm: 'azure-arm-connection'
+        backendAzureRmResourceGroupName: $(BACKEND_RESOURCE_GROUP_NAME)
+        backendAzureRmStorageAccountName: $(BACKEND_STORAGE_ACCOUNT_NAME)
+        backendAzureRmContainerName: $(BACKEND_CONTAINER_NAME)
+        backendAzureRmKey: 'dev.tfstate'
+
+    - task: TerraformTaskV4@4
+      displayName: 'Terraform Plan'
+      inputs:
+        provider: 'azurerm'
+        command: 'plan'
+        workingDirectory: '$(System.DefaultWorkingDirectory)'
+        commandOptions: '-var-file="environments/dev.tfvars" -var="image_tag=$(tag)" -out=tfplan'
+        environmentServiceNameAzureRM: 'azure-arm-connection'
+      env:
+        ARM_CLIENT_ID: $(ARM_CLIENT_ID)
+        ARM_CLIENT_SECRET: $(ARM_CLIENT_SECRET)
+        ARM_SUBSCRIPTION_ID: $(ARM_SUBSCRIPTION_ID)
+        ARM_TENANT_ID: $(ARM_TENANT_ID)
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish Terraform Plan'
+      inputs:
+        targetPath: '$(System.DefaultWorkingDirectory)/tfplan'
+        artifact: 'tfplan-dev'
+        publishLocation: 'pipeline'
+
+- stage: TerraformApplyDev
+  displayName: 'Terraform Apply - Dev'
+  dependsOn: TerraformPlanDev
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: TerraformApply
+    displayName: 'Deploy Infrastructure'
+    pool:
+      vmImage: $(vmImageName)
+    environment: 'dev'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download Terraform Plan'
+            inputs:
+              buildType: 'current'
+              artifactName: 'tfplan-dev'
+              targetPath: '$(System.DefaultWorkingDirectory)'
+
+          - task: TerraformInstaller@0
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Init'
+            inputs:
+              provider: 'azurerm'
+              command: 'init'
+              workingDirectory: '$(System.DefaultWorkingDirectory)'
+              backendServiceArm: 'azure-arm-connection'
+              backendAzureRmResourceGroupName: $(BACKEND_RESOURCE_GROUP_NAME)
+              backendAzureRmStorageAccountName: $(BACKEND_STORAGE_ACCOUNT_NAME)
+              backendAzureRmContainerName: $(BACKEND_CONTAINER_NAME)
+              backendAzureRmKey: 'dev.tfstate'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Apply'
+            inputs:
+              provider: 'azurerm'
+              command: 'apply'
+              workingDirectory: '$(System.DefaultWorkingDirectory)'
+              commandOptions: 'tfplan'
+              environmentServiceNameAzureRM: 'azure-arm-connection'
+            env:
+              ARM_CLIENT_ID: $(ARM_CLIENT_ID)
+              ARM_CLIENT_SECRET: $(ARM_CLIENT_SECRET)
+              ARM_SUBSCRIPTION_ID: $(ARM_SUBSCRIPTION_ID)
+              ARM_TENANT_ID: $(ARM_TENANT_ID)
+
+- stage: TerraformPlanProd
+  displayName: 'Terraform Plan - Prod'
+  dependsOn: TerraformApplyDev
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: TerraformPlan
+    displayName: 'Run Terraform Plan'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+    - task: TerraformInstaller@0
+      displayName: 'Install Terraform'
+      inputs:
+        terraformVersion: $(terraformVersion)
+
+    - task: TerraformTaskV4@4
+      displayName: 'Terraform Init'
+      inputs:
+        provider: 'azurerm'
+        command: 'init'
+        workingDirectory: '$(System.DefaultWorkingDirectory)'
+        backendServiceArm: 'azure-arm-connection'
+        backendAzureRmResourceGroupName: $(BACKEND_RESOURCE_GROUP_NAME)
+        backendAzureRmStorageAccountName: $(BACKEND_STORAGE_ACCOUNT_NAME)
+        backendAzureRmContainerName: $(BACKEND_CONTAINER_NAME)
+        backendAzureRmKey: 'prod.tfstate'
+
+    - task: TerraformTaskV4@4
+      displayName: 'Terraform Plan'
+      inputs:
+        provider: 'azurerm'
+        command: 'plan'
+        workingDirectory: '$(System.DefaultWorkingDirectory)'
+        commandOptions: '-var-file="environments/prod.tfvars" -var="image_tag=$(tag)" -out=tfplan'
+        environmentServiceNameAzureRM: 'azure-arm-connection'
+      env:
+        ARM_CLIENT_ID: $(ARM_CLIENT_ID)
+        ARM_CLIENT_SECRET: $(ARM_CLIENT_SECRET)
+        ARM_SUBSCRIPTION_ID: $(ARM_SUBSCRIPTION_ID)
+        ARM_TENANT_ID: $(ARM_TENANT_ID)
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish Terraform Plan'
+      inputs:
+        targetPath: '$(System.DefaultWorkingDirectory)/tfplan'
+        artifact: 'tfplan-prod'
+        publishLocation: 'pipeline'
+
+- stage: TerraformApplyProd
+  displayName: 'Terraform Apply - Prod'
+  dependsOn: TerraformPlanProd
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: TerraformApply
+    displayName: 'Deploy Infrastructure'
+    pool:
+      vmImage: $(vmImageName)
+    environment: 'prod'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download Terraform Plan'
+            inputs:
+              buildType: 'current'
+              artifactName: 'tfplan-prod'
+              targetPath: '$(System.DefaultWorkingDirectory)'
+
+          - task: TerraformInstaller@0
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Init'
+            inputs:
+              provider: 'azurerm'
+              command: 'init'
+              workingDirectory: '$(System.DefaultWorkingDirectory)'
+              backendServiceArm: 'azure-arm-connection'
+              backendAzureRmResourceGroupName: $(BACKEND_RESOURCE_GROUP_NAME)
+              backendAzureRmStorageAccountName: $(BACKEND_STORAGE_ACCOUNT_NAME)
+              backendAzureRmContainerName: $(BACKEND_CONTAINER_NAME)
+              backendAzureRmKey: 'prod.tfstate'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Apply'
+            inputs:
+              provider: 'azurerm'
+              command: 'apply'
+              workingDirectory: '$(System.DefaultWorkingDirectory)'
+              commandOptions: 'tfplan'
+              environmentServiceNameAzureRM: 'azure-arm-connection'
+            env:
+              ARM_CLIENT_ID: $(ARM_CLIENT_ID)
+              ARM_CLIENT_SECRET: $(ARM_CLIENT_SECRET)
+              ARM_SUBSCRIPTION_ID: $(ARM_SUBSCRIPTION_ID)
+              ARM_TENANT_ID: $(ARM_TENANT_ID)
